@@ -1,0 +1,20 @@
+{
+  "name": "Agenda D-Money",
+  "short_name": "Agenda",
+  "description": "Agenda de rendez-vous clients : prospecter, réactiver, déployer, réunion.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "lang": "fr",
+  "background_color": "#12307a",
+  "theme_color": "#12307a",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

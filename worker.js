@@ -8,7 +8,9 @@ const SCHEMA = [
 `CREATE TABLE IF NOT EXISTS appointments (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, type TEXT NOT NULL, nom TEXT, soc TEXT, sujet TEXT, com TEXT, extra TEXT, start_ts INTEGER NOT NULL, avant INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 `CREATE TABLE IF NOT EXISTS participants (appt_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (appt_id, user_id))`,
 `CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, appt_id TEXT NOT NULL, user_id TEXT NOT NULL, minutes_before INTEGER NOT NULL, fire_ts INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', sent_at INTEGER, UNIQUE (appt_id, user_id, minutes_before))`,
-`CREATE INDEX IF NOT EXISTS idx_rem_due ON reminders (status, fire_ts)`];
+`CREATE INDEX IF NOT EXISTS idx_rem_due ON reminders (status, fire_ts)`,
+`CREATE TABLE IF NOT EXISTS reset_tokens (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+`CREATE TABLE IF NOT EXISTS attempts (k TEXT PRIMARY KEY, n INTEGER NOT NULL, t INTEGER NOT NULL)`];
 
 const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 const b64u = b => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -73,6 +75,7 @@ async function runReminders(env) {
   await ensureSchema(env);
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) return;
   const now = Date.now();
+  await env.DB.batch([env.DB.prepare('DELETE FROM attempts WHERE t<?').bind(now - WIN), env.DB.prepare('DELETE FROM reset_tokens WHERE expires_at<?').bind(now)]);
   await env.DB.prepare("UPDATE reminders SET status='expired' WHERE status='pending' AND fire_ts < ?").bind(now - 30 * 60000).run();
   // On « réserve » les rappels avant l'envoi : c'est ce qui empêche les doublons.
   const due = (await env.DB.prepare("UPDATE reminders SET status='sent', sent_at=?1 WHERE id IN (SELECT id FROM reminders WHERE status='pending' AND fire_ts<=?1 ORDER BY fire_ts LIMIT 10) RETURNING appt_id, user_id, minutes_before").bind(now).all()).results || [];
@@ -93,6 +96,11 @@ async function getUser(req, env) {
   return env.DB.prepare('SELECT u.id,u.name,u.phone FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.created_at>?').bind(await sha(t), Date.now() - 365 * 864e5).first();
 }
 async function newSession(env, uid) { const t = rid() + rid(); await env.DB.prepare('INSERT INTO sessions VALUES (?,?,?)').bind(await sha(t), uid, Date.now()).run(); return t; }
+const WIN = 15 * 60000, num8 = v => String(v || '').replace(/\D/g, '').slice(-8);
+const blocked = async (env, k, max) => { const r = await env.DB.prepare('SELECT n,t FROM attempts WHERE k=?').bind(k).first(); return !!r && r.t > Date.now() - WIN && r.n >= max; };
+const bump = (env, k) => env.DB.prepare('INSERT INTO attempts (k,n,t) VALUES (?1,1,?2) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN t<?2-?3 THEN 1 ELSE n+1 END, t=CASE WHEN t<?2-?3 THEN ?2 ELSE t END').bind(k, Date.now(), WIN).run();
+const unbump = (env, k) => env.DB.prepare('DELETE FROM attempts WHERE k=?').bind(k).run();
+const TROP = () => json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
 const s = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 function clean(b) {
   const ts = Number(b.ts), avant = Number(b.avant || 0);
@@ -124,10 +132,33 @@ async function api(req, env, url) {
     try { await env.DB.prepare('INSERT INTO users VALUES (?,?,?,?,?,?,?)').bind(id, name, name.toLowerCase(), s(B.phone, 30), salt, await hashPin(pin, salt), Date.now()).run(); } catch (e) { return json({ error: 'Ce nom est déjà utilisé' }, 409); }
     return json({ token: await newSession(env, id) });
   }
+  const ip = 'ip:' + (req.headers.get('CF-Connecting-IP') || 'x');
   if (p === '/login') {
-    const u = await env.DB.prepare('SELECT * FROM users WHERE name_key=?').bind(s(B.name, 40).toLowerCase()).first();
-    if (!u || (await hashPin(String(B.pin || ''), u.salt)) !== u.pin_hash) return json({ error: 'Nom ou code incorrect' }, 401);
+    const nk = s(B.name, 40).toLowerCase(), k1 = 'login:' + nk;
+    if (await blocked(env, k1, 5) || await blocked(env, ip, 30)) return TROP();
+    const u = await env.DB.prepare('SELECT * FROM users WHERE name_key=?').bind(nk).first();
+    if (!u || (await hashPin(String(B.pin || ''), u.salt)) !== u.pin_hash) { await bump(env, k1); await bump(env, ip); return json({ error: 'Nom ou code incorrect' }, 401); }
+    await unbump(env, k1);
     return json({ token: await newSession(env, u.id) });
+  }
+  if (p === '/reset/verify') {   // étape 1 : le serveur vérifie nom + téléphone + code d'équipe
+    const nk = s(B.name, 40).toLowerCase(), k1 = 'reset:' + nk, k2 = 'r' + ip;
+    if (await blocked(env, k1, 5) || await blocked(env, k2, 20)) return TROP();
+    const u = await env.DB.prepare('SELECT * FROM users WHERE name_key=?').bind(nk).first(), ph = num8(B.phone);
+    const ok = !!u && ph.length >= 8 && num8(u.phone) === ph && !!env.TEAM_CODE && s(B.teamCode, 100) === String(env.TEAM_CODE).trim();
+    if (!ok) { await bump(env, k1); await bump(env, k2); return json({ error: 'Informations incorrectes' }, 403); }
+    const t = rid() + rid();
+    await env.DB.batch([env.DB.prepare('DELETE FROM reset_tokens WHERE user_id=?').bind(u.id), env.DB.prepare('INSERT INTO reset_tokens VALUES (?,?,?)').bind(await sha(t), u.id, Date.now() + 10 * 60000), env.DB.prepare('DELETE FROM attempts WHERE k=?').bind(k1)]);
+    return json({ resetToken: t });
+  }
+  if (p === '/reset/confirm') {  // étape 2 : nouveau code, enregistré avec le même hachage que l'inscription
+    if (await blocked(env, 'r' + ip, 20)) return TROP();
+    const pin = String(B.newPin || ''); if (pin.length < 6) return json({ error: 'Code personnel : 6 caractères minimum' }, 400);
+    const th = await sha(s(B.resetToken, 200)), row = await env.DB.prepare('SELECT user_id FROM reset_tokens WHERE token_hash=? AND expires_at>?').bind(th, Date.now()).first();
+    if (!row) { await bump(env, 'r' + ip); return json({ error: 'Demande expirée, recommencez' }, 403); }
+    const salt = rid();
+    await env.DB.batch([env.DB.prepare('UPDATE users SET salt=?,pin_hash=? WHERE id=?').bind(salt, await hashPin(pin, salt), row.user_id), env.DB.prepare('DELETE FROM reset_tokens WHERE user_id=?').bind(row.user_id), env.DB.prepare('DELETE FROM sessions WHERE user_id=?').bind(row.user_id)]);
+    return json({ ok: true });
   }
   const me = await getUser(req, env); if (!me) return json({ error: 'Session expirée, reconnectez-vous' }, 401);
   if (p === '/me') return json({ id: me.id, name: me.name });

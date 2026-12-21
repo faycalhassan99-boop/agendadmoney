@@ -55,12 +55,23 @@ h2{font-size:16px;margin:16px 0 8px}
 <div id="alert"></div>
 <div id="auth" class="card" style="display:none"><b id="atitle">Connexion</b>
 <label for="an">Nom</label><input id="an" autocomplete="username">
-<div id="aphonebox" style="display:none"><label for="ap">Téléphone (facultatif)</label><input id="ap" type="tel"></div>
+<div id="aphonebox" style="display:none"><label for="ap">Téléphone (nécessaire pour récupérer votre code)</label><input id="ap" type="tel"></div>
 <label for="apin">Code personnel (6 caractères minimum)</label><input id="apin" type="password" autocomplete="current-password">
 <div id="acodebox" style="display:none"><label for="ac">Code d’équipe (donné par votre responsable)</label><input id="ac" type="password"></div>
 <button class="add" id="abtn" type="button">Se connecter</button>
 <button class="ghost" id="aswitch" type="button" style="margin-top:8px">Créer mon compte</button>
+<p style="text-align:center;margin:12px 0 0"><a href="#" id="forgot">Code personnel oublié ?</a></p>
 <div class="note" id="aerr" style="color:#c0392b"></div></div>
+<div id="reset" class="card" style="display:none"><b>Code personnel oublié</b>
+<div id="rstep1"><label for="rn">Nom</label><input id="rn" autocomplete="off">
+<label for="rp">Numéro de téléphone (celui de votre inscription)</label><input id="rp" type="tel" autocomplete="off">
+<label for="rc">Code d’équipe</label><input id="rc" type="password" autocomplete="off">
+<button class="add" id="rnext" type="button">Continuer</button></div>
+<div id="rstep2" style="display:none"><label for="rpin">Nouveau code personnel (6 caractères minimum)</label><input id="rpin" type="password" autocomplete="new-password">
+<label for="rpin2">Confirmer le nouveau code</label><input id="rpin2" type="password" autocomplete="new-password">
+<button class="add" id="rsave" type="button">Enregistrer le nouveau code</button></div>
+<button class="ghost" id="rback" type="button" style="margin-top:8px">Retour à la connexion</button>
+<div class="note" id="rerr" style="color:#c0392b"></div></div>
 <div id="app" style="display:none">
 <div class="who"><span>👤 <b id="me"></b></span><button class="ghost small" id="logout" type="button">Se déconnecter</button></div>
 <div id="importbox" class="card" style="display:none">J’ai trouvé <b id="importn"></b> rendez-vous enregistrés sur cet appareil. <button class="add" id="importbtn" type="button">Les importer</button></div>
@@ -134,9 +145,17 @@ function lab(r){var a=r.nom||'';if(r.soc)a+=(a?' ('+r.soc+')':r.soc);if(r.sujet)
 
 /* ---- connexion ---- */
 $('aswitch').onclick=function(){reg=!reg;$('atitle').textContent=reg?'Créer mon compte':'Connexion';$('abtn').textContent=reg?'Créer mon compte':'Se connecter';$('aswitch').textContent=reg?'J’ai déjà un compte':'Créer mon compte';$('aphonebox').style.display=$('acodebox').style.display=reg?'block':'none'};
-$('abtn').onclick=function(){$('aerr').textContent='';api(reg?'/register':'/login',{method:'POST',body:{name:$('an').value,phone:$('ap').value,pin:$('apin').value,teamCode:$('ac').value}}).then(function(d){TOKEN=d.token;ls(TK,TOKEN);start()}).catch(function(e){$('aerr').textContent=e.message})};
+$('abtn').onclick=function(){$('aerr').style.color='#c0392b';$('aerr').textContent='';api(reg?'/register':'/login',{method:'POST',body:{name:$('an').value,phone:$('ap').value,pin:$('apin').value,teamCode:$('ac').value}}).then(function(d){TOKEN=d.token;ls(TK,TOKEN);start()}).catch(function(e){$('aerr').textContent=e.message})};
 $('logout').onclick=function(){ls(TK,null);location.reload()};
 function start(){api('/me').then(function(m){ME=m;$('me').textContent=m.name;$('auth').style.display='none';$('app').style.display='block';loadC();renderC();refresh();checkImport();pushStatus()}).catch(function(e){if(e.status===401){ls(TK,null);TOKEN=''}$('auth').style.display='block';$('app').style.display='none';$('aerr').textContent=e.status===401?'':e.message})}
+
+/* ---- code personnel oublié ---- */
+var rtok='';
+$('forgot').onclick=function(e){e.preventDefault();$('auth').style.display='none';$('reset').style.display='block';$('rstep1').style.display='block';$('rstep2').style.display='none';$('rerr').textContent=''};
+$('rback').onclick=function(){$('reset').style.display='none';$('auth').style.display='block'};
+$('rnext').onclick=function(){$('rerr').textContent='';api('/reset/verify',{method:'POST',body:{name:$('rn').value,phone:$('rp').value,teamCode:$('rc').value}}).then(function(d){rtok=d.resetToken;$('rstep1').style.display='none';$('rstep2').style.display='block'}).catch(function(e){$('rerr').textContent=e.message})};
+$('rsave').onclick=function(){if($('rpin').value!==$('rpin2').value){$('rerr').textContent='Les deux codes ne sont pas identiques.';return}
+api('/reset/confirm',{method:'POST',body:{resetToken:rtok,newPin:$('rpin').value}}).then(function(){rtok='';$('reset').style.display='none';$('auth').style.display='block';$('an').value=$('rn').value;$('apin').value='';$('aerr').style.color='var(--tx)';$('aerr').textContent='Code modifié. Connectez-vous avec votre nouveau code.'}).catch(function(e){$('rerr').textContent=e.message})};
 
 /* ---- formulaire ---- */
 var d0=djp(Date.now());$('date').value=d0.y+'-'+pad(d0.m)+'-'+pad(d0.d);
